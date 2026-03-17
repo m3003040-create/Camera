@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>AR Face Morphing Engine</title>
+<style>
+body,html{margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;background-color:#050505;font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;}
+#container{position:relative;width:100%;height:100%;display:flex;justify-content:center;align-items:center;}
+video{position:absolute;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);z-index:1;opacity:0.3;}
+canvas.output_canvas{position:absolute;width:100%;height:100%;object-fit:cover;z-index:2;transform:scaleX(-1);}
+#ui-layer{position:absolute;z-index:3;bottom:30px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;gap:15px;background:rgba(20,20,20,0.85);padding:25px;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,0.7);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.1);width:90%;max-width:400px;transition:all 0.3s ease;}
+.btn-group{display:flex;gap:10px;width:100%;}
+button,label.file-label{flex:1;background:linear-gradient(135deg,#4f46e5 0%,#7c3aed 100%);color:white;border:none;padding:14px 20px;border-radius:10px;font-weight:600;font-size:14px;cursor:pointer;text-align:center;transition:transform 0.2s,box-shadow 0.2s;text-transform:uppercase;letter-spacing:0.5px;}
+button:hover,label.file-label:hover{transform:translateY(-2px);box-shadow:0 5px 15px rgba(124,58,237,0.4);}
+input[type="file"]{display:none;}
+.status-bar{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#a1a1aa;margin-bottom:5px;}
+.indicator{width:8px;height:8px;border-radius:50%;background:#ef4444;box-shadow:0 0 8px #ef4444;}
+.indicator.active{background:#22c55e;box-shadow:0 0 12px #22c55e;}
+#texture-preview{width:100%;height:120px;border-radius:8px;background:#111;border:1px dashed #444;display:flex;justify-content:center;align-items:center;overflow:hidden;position:relative;}
+#texture-preview img{width:100%;height:100%;object-fit:cover;opacity:0.7;}
+.sliders{display:flex;flex-direction:column;gap:10px;}
+.slider-row{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#d4d4d8;}
+input[type="range"]{-webkit-appearance:none;width:60%;background:rgba(255,255,255,0.1);height:4px;border-radius:2px;outline:none;}
+input[type="range"]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:12px;height:12px;border-radius:50%;background:#a855f7;cursor:pointer;}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/EffectComposer.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/RenderPass.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/ShaderPass.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/shaders/CopyShader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/shaders/LuminosityHighPassShader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/UnrealBloomPass.js"></script>
+</head>
+<body>
+<div id="container">
+<video class="input_video" autoplay playsinline></video>
+<canvas class="output_canvas"></canvas>
+<div id="ui-layer">
+<div class="status-bar">
+<span id="status-text">SYSTEM STANDBY</span>
+<div class="indicator" id="status-indicator"></div>
+</div>
+<div id="texture-preview">
+<span style="color:#666;font-size:12px;position:absolute;z-index:0;">NO TARGET TEXTURE</span>
+<img id="uploaded-img" style="display:none;z-index:1;">
+</div>
+<div class="sliders">
+<div class="slider-row"><span>Contrast</span><input type="range" id="contrast-sl" min="0" max="2" step="0.1" value="1.2"></div>
+<div class="slider-row"><span>Lighting</span><input type="range" id="light-sl" min="0" max="3" step="0.1" value="1.5"></div>
+</div>
+<div class="btn-group">
+<label class="file-label">LOAD FACE<input type="file" id="image-upload" accept="image/png, image/jpeg, image/jpg"></label>
+<button id="start-btn">ENGAGE AR</button>
+</div>
+</div>
+</div>
+<script>
+const videoElement=document.getElementsByClassName('input_video')[0];
+const canvasElement=document.getElementsByClassName('output_canvas')[0];
+const uiLayer=document.getElementById('ui-layer');
+const statusText=document.getElementById('status-text');
+const statusInd=document.getElementById('status-indicator');
+const uploadInput=document.getElementById('image-upload');
+const startBtn=document.getElementById('start-btn');
+const uploadedImg=document.getElementById('uploaded-img');
+const contrastSl=document.getElementById('contrast-sl');
+const lightSl=document.getElementById('light-sl');
+let isRunning=false;
+let scene,camera,renderer,composer,faceMesh3D,faceMaterial,directionalLight,ambientLight;
+let targetTexture=null;
+let customGeometry=new THREE.BufferGeometry();
+const vertexCount=468;
+const positions=new Float32Array(vertexCount*3);
+const uvs=new Float32Array(vertexCount*2);
+const indices=[];
+for(let i=0;i<vertexCount-2;i++){indices.push(i,i+1,i+2);}
+customGeometry.setAttribute('position',new THREE.BufferAttribute(positions,3));
+customGeometry.setAttribute('uv',new THREE.BufferAttribute(uvs,2));
+customGeometry.setIndex(indices);
+function initThree(){
+renderer=new THREE.WebGLRenderer({canvas:canvasElement,alpha:true,antialias:true});
+renderer.setSize(window.innerWidth,window.innerHeight);
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.0;
+scene=new THREE.Scene();
+camera=new THREE.PerspectiveCamera(45,window.innerWidth/window.innerHeight,0.1,1000);
+camera.position.z=5;
+ambientLight=new THREE.AmbientLight(0xffffff,0.6);
+scene.add(ambientLight);
+directionalLight=new THREE.DirectionalLight(0xffffff,parseFloat(lightSl.value));
+directionalLight.position.set(0,1,1).normalize();
+scene.add(directionalLight);
+faceMaterial=new THREE.MeshStandardMaterial({
+color:0xffffff,
+roughness:0.4,
+metalness:0.1,
+transparent:true,
+opacity:0.95,
+side:THREE.DoubleSide,
+flatShading:false
+});
+faceMesh3D=new THREE.Mesh(customGeometry,faceMaterial);
+scene.add(faceMesh3D);
+composer=new THREE.EffectComposer(renderer);
+const renderPass=new THREE.RenderPass(scene,camera);
+composer.addPass(renderPass);
+const bloomPass=new THREE.UnrealBloomPass(new THREE.Vector2(window.innerWidth,window.innerHeight),0.15,0.4,0.85);
+composer.addPass(bloomPass);
+const ColorCorrectionShader={
+uniforms:{"tDiffuse":{value:null},"contrast":{value:parseFloat(contrastSl.value)}},
+vertexShader:"varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}",
+fragmentShader:"uniform sampler2D tDiffuse;uniform float contrast;varying vec2 vUv;void main(){vec4 texel=texture2D(tDiffuse,vUv);texel.rgb=(texel.rgb-0.5)*contrast+0.5;gl_FragColor=texel;}"
+};
+const colorPass=new THREE.ShaderPass(ColorCorrectionShader);
+composer.addPass(colorPass);
+contrastSl.addEventListener('input',(e)=>{colorPass.uniforms["contrast"].value=parseFloat(e.target.value);});
+lightSl.addEventListener('input',(e)=>{directionalLight.intensity=parseFloat(e.target.value);});
+window.addEventListener('resize',()=>{
+camera.aspect=window.innerWidth/window.innerHeight;
+camera.updateProjectionMatrix();
+renderer.setSize(window.innerWidth,window.innerHeight);
+composer.setSize(window.innerWidth,window.innerHeight);
+});
+}
+function processTexture(imageSource){
+const tempCanvas=document.createElement('canvas');
+tempCanvas.width=512;tempCanvas.height=512;
+const ctx=tempCanvas.getContext('2d');
+ctx.filter='contrast(110%) saturate(120%) brightness(105%)';
+ctx.drawImage(imageSource,0,0,512,512);
+targetTexture=new THREE.CanvasTexture(tempCanvas);
+targetTexture.anisotropy=renderer.capabilities.getMaxAnisotropy();
+targetTexture.minFilter=THREE.LinearMipMapLinearFilter;
+faceMaterial.map=targetTexture;
+faceMaterial.needsUpdate=true;
+}
+uploadInput.addEventListener('change',(e)=>{
+const file=e.target.files[0];
+if(!file)return;
+const reader=new FileReader();
+reader.onload=(event)=>{
+uploadedImg.src=event.target.result;
+uploadedImg.style.display='block';
+uploadedImg.onload=()=>processTexture(uploadedImg);
+statusText.innerText="TEXTURE LOADED";
+};
+reader.readAsDataURL(file);
+});
+function onResults(results){
+if(results.multiFaceLandmarks&&results.multiFaceLandmarks.length>0){
+const landmarks=results.multiFaceLandmarks[0];
+const posAttr=customGeometry.attributes.position;
+const uvAttr=customGeometry.attributes.uv;
+const w=window.innerWidth;
+const h=window.innerHeight;
+const aspect=w/h;
+for(let i=0;i<vertexCount;i++){
+const lm=landmarks[i];
+let x=(lm.x-0.5)*10*aspect;
+let y=-(lm.y-0.5)*10;
+let z=-lm.z*10;
+posAttr.setXYZ(i,x,y,z);
+if(!targetTexture) {
+uvAttr.setXY(i,lm.x,1-lm.y);
+}
+}
+posAttr.needsUpdate=true;
+if(!targetTexture) uvAttr.needsUpdate=true;
+customGeometry.computeVertexNormals();
+}
+composer.render();
+}
+const faceMesh=new FaceMesh({locateFile:(file)=>{return `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`;}});
+faceMesh.setOptions({maxNumFaces:1,refineLandmarks:true,minDetectionConfidence:0.6,minTrackingConfidence:0.6});
+faceMesh.onResults(onResults);
+const cam=new Camera(videoElement,{
+onFrame:async()=>{if(isRunning)await faceMesh.send({image:videoElement});},
+width:1280,height:720
+});
+startBtn.addEventListener('click',()=>{
+if(!isRunning){
+initThree();
+cam.start();
+isRunning=true;
+startBtn.innerText="SYSTEM ACTIVE";
+startBtn.style.background="linear-gradient(135deg, #16a34a 0%, #22c55e 100%)";
+statusInd.classList.add('active');
+statusText.innerText="TRACKING FACE";
+setTimeout(()=>{uiLayer.style.opacity="0.2";},3000);
+uiLayer.addEventListener('mouseenter',()=>{uiLayer.style.opacity="1";});
+uiLayer.addEventListener('mouseleave',()=>{uiLayer.style.opacity="0.2";});
+}
+});
+</script>
+</body>
+</html>
